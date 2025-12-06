@@ -1,0 +1,644 @@
+---
+title: "Data processing"
+---
+
+## **Methods**
+
+### Data Source and Study Design
+
+This project uses the **“Crime Data from 2020 to Present”** released by the Los Angeles Police Department (LAPD) through the City of Los Angeles Open Data portal. Each row in the dataset represents a **single reported crime incident**, with the police department report number (DR_NO) serving as a unique identifier.
+
+The analysis is **observational** and **retrospective**: we do not manipulate any variables, but instead describe and explore patterns in crime over time and space between **January 2020 and December 2025**.
+
+```{r}
+#| include: false
+library(tidyverse)
+library(lubridate)
+crime_raw <- readr::read_csv("/Users/huangyitong/Desktop/PM566/yitong website/data/Crime_Data_from_2020_to_Present_20251205.csv")
+
+```
+
+------------------------------------------------------------------------
+
+It is shown that the dataset have 1004894 records along with 27 variables
+
+### Variables of Interest
+
+From the full dataset, the key variables used in this project include:
+
+-   **Temporal variables**
+
+    -   `DATE OCC` / `Date Rptd` – date and time the crime occurred / was reported
+
+    -   Derived variables:
+
+        -   **year**, **month**, **day of week (dow)**, **hour of day**
+
+-   **Crime classification**
+
+    -   `Part 1-2` – FBI Part I vs Part II crime indicator
+
+    -   `Crm Cd` – numeric crime code
+
+    -   `Crm Cd Desc` – textual description of the crime
+
+-   **Geographic information**
+
+    -   `AREA` / `AREA NAME` – LAPD patrol division
+
+    -   `Rpt Dist No` – reporting district
+
+    -   `LAT`, `LON` – approximate latitude and longitude of the incident
+
+-   **Victim characteristics**
+
+    -   `Vict Age` – age of the victim
+
+    -   `Vict Sex` – sex of the victim (M/F/X)
+
+    -   `Vict Descent` – coded race/ethnicity category
+
+-   **Contextual variables**
+
+    -   `Premis Desc` – type of location (e.g., street, residence, parking lot)
+
+    -   `Weapon Desc` – weapon used, if applicable
+
+    -   `Status` / `Status Desc` – case disposition (e.g., arrest, investigation continued)
+
+These variables are used both for **descriptive summaries** and for **exploratory modeling** of temporal and spatial crime patterns.
+
+### Data Cleaning and Preparation
+
+All data preparation was conducted in **R** using the `tidyverse` ecosystem.
+
+Key steps included:
+
+1.  **Date–time parsing**
+
+    -   Converted `DATE OCC` and `Date Rptd` into proper date-time objects.
+
+    -   Created derived variables:
+
+        -   `year` (calendar year of occurrence)
+
+        -   `month` (first day of the month)
+
+        -   `dow` (day of week, labeled)
+
+        -   `hour` (integer from 0–23 based on `TIME OCC`).
+
+2.  **Filtering and validity checks**
+
+    -   Removed records with missing or clearly invalid dates.
+
+    -   For victim age, excluded ages ≤ 0 or \> 120 as implausible.
+
+    -   Dropped rows with missing or zeroed coordinates when creating maps.
+
+3.  **Standardizing categorical variables**
+
+    -   Standardized the text of `AREA NAME` and `Crm Cd Desc` to ensure consistent grouping.
+
+    -   Grouped rare crime types as “Other” where necessary for clearer visualizations.
+
+4.  **Spatial preparation**
+
+    -   Converted `LAT` and `LON` to numeric and used them for mapping.
+
+    -   Recognized that coordinates are jittered for privacy and used them only for area-level pattern detection (not for exact address-level inference).
+
+5.  **Time series aggregation**
+
+    -   Aggregated crime counts by **month** for overall temporal trends and time-series modeling.
+
+    -   For deeper analyses, also aggregated by **month × crime type** and **year × AREA NAME**.
+
+A detailed, step-by-step log of the data cleaning code and intermediate checks will be provided on the **“About the Data”**page of the website.
+
+### Data Cleaning Steps
+
+step1:Remove records that lack enough information
+
+(have blank or missing values in sex OR race)
+
+```{r}
+# ---- Step 1: remove records lacking sex or race ----
+crime_step1 <- crime_raw %>%
+  mutate(
+    sex_raw  = str_trim(`Vict Sex`),
+    race_raw = str_trim(`Vict Descent`)
+  ) %>%
+  filter(
+    !is.na(sex_raw),  sex_raw  != "",
+    !is.na(race_raw), race_raw != ""
+  )
+
+
+```
+
+step2:Create Part I vs Part II
+
+```{r}
+# ---- Step 2: create Part I vs Part II ----
+crime_step2 <- crime_step1 %>%
+  mutate(
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    )
+  ) %>%
+  # keep only Part I / II
+  filter(!is.na(part))
+
+```
+
+step3:Complete the abbreviations for some variable(like sex and race, any time occasion less than 100 is 12:00PM and should be complete)
+
+```{r}
+
+# helper: TIME OCC -> hour (0–23) robustly
+time_to_hour <- function(x) {
+  x <- as.integer(x)
+
+  dplyr::case_when(
+    is.na(x) ~ NA_integer_,
+    x == 2400 ~ 0L,                     # 24:00 -> 0
+    x < 0 | x > 2359 ~ NA_integer_,     # invalid times
+    x %% 100 >= 60 ~ NA_integer_,       # invalid minutes
+    TRUE ~ x %/% 100                    # HHMM -> HH (e.g., 30 -> 0, 845 -> 8)
+  )
+}
+
+# helper: TIME OCC -> "HH:MM" character
+time_to_hm <- function(x) {
+  x <- as.integer(x)
+
+  # invalid -> NA
+  x[ x < 0 | x > 2359 | x %% 100 >= 60 ] <- NA
+
+  hour   <- x %/% 100
+  minute <- x %% 100
+
+  ifelse(
+    is.na(x),
+    NA_character_,
+    sprintf("%02d:%02d", hour, minute)
+  )
+}
+
+crime_step3 <- crime_step2 %>%
+  mutate(
+    # parse occurrence date
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+
+    # expanded sex label
+    sex = case_when(
+      sex_raw == "M" ~ "Male",
+      sex_raw == "F" ~ "Female",
+      TRUE           ~ "Other / Unknown"
+    ),
+
+    # expanded race label (rough grouping – adjust as you like)
+    race = case_when(
+      race_raw == "W" ~ "White",
+      race_raw == "B" ~ "Black",
+      race_raw == "H" ~ "Hispanic",
+      race_raw %in% c("A", "C", "J", "K", "L", "V") ~ "Asian / Pacific",
+      race_raw == "X" ~ "Unknown",
+      TRUE            ~ "Other"
+    ),
+
+    # time variables
+    hour_24 = time_to_hour(`TIME OCC`),   # numeric hour 0–23
+    time_hm = time_to_hm(`TIME OCC`),    # "HH:MM"
+    month   = month(date_occ, label = TRUE, abbr = TRUE),
+    year    = year(date_occ)
+  )
+
+```
+
+step4:Comparing to the other four years, the record for 2025 is so incomplete, so removed the 2025 data
+
+```{r}
+# ---- Step 4: remove 2025, keep 2020–2024 ----
+crime_step4 <- crime_step3 %>%
+  filter(!is.na(year),
+         year >= 2020, year <= 2024)
+
+```
+
+step5:the variable meaning code(Which have No) does not have so much use for us to learn, so removed the code write code to do all this step, each step divided.
+
+```{r}
+# ---- Step 5: drop code variables, keep descriptive ones ----
+crime_clean <- crime_step4 %>%
+  select(
+    # IDs and date/time
+    DR_NO,
+    date_occ,
+    `Date Rptd`,
+    time_hm,
+    hour_24,
+    month,
+    year,
+
+    # descriptive fields
+    `AREA NAME`,
+    part,
+    `Crm Cd Desc`,
+    `Premis Desc`,
+    `Weapon Desc`,
+    `Status Desc`,
+
+    # victim & location
+    `Vict Age`,
+    sex,
+    race,
+    LOCATION,
+    `Cross Street`,
+    LAT,
+    LON
+  )
+
+
+```
+
+# **Results(coding of the process)**
+
+### 1.overall time trend plot 
+
+```{r}
+# ---- Extract year + Part classification ----
+crime_year_part <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(year),
+    year >= 2020, year <= 2024,         # ignore 2025
+    !is.na(part)
+  )
+
+# ---- Summarize crime counts by year × Part ----
+crime_yearly_part <- crime_year_part %>%
+  count(year, part, name = "n")
+
+# ---- Grouped Bar Plot ----
+ggplot(crime_yearly_part,
+       aes(x = factor(year), y = n, fill = part)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Crime Numbers in Los Angeles (2020–2024)",
+    subtitle = "Stratified by Part I vs Part II",
+    x = "Year",
+    y = "Number of Crimes",
+    fill = "Crime Category"
+  ) +
+  theme_minimal() +
+  scale_fill_brewer(palette = "Set2")
+
+
+```
+
+### 2.Overall month trend plot
+
+```{r}
+# ---- Extract month + Part classification ----
+crime_month_part <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    month = month(date_occ, label = TRUE, abbr = TRUE),  # Jan, Feb, ...
+    month_num = month(date_occ),                         # numeric month for ordering
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(month),
+    year >= 2020, year <= 2024,    # IGNORE 2025
+    !is.na(part)
+  )
+
+# ---- Aggregate crime counts by month across all 2020–2024 ----
+crime_monthly_part <- crime_month_part %>%
+  count(month_num, month, part, name = "n") %>%
+  arrange(month_num)
+
+# ---- Bar plot: Month vs Total Crime Count (stratified by Part I / II) ----
+ggplot(crime_monthly_part,
+       aes(x = month, y = n, fill = part)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Crime Numbers by Month (Aggregated 2020–2024)",
+    subtitle = "Stratified by Part I vs Part II",
+    x = "Month",
+    y = "Total Crime Count (2020–2024)",
+    fill = "Crime Category"
+  ) +
+  scale_fill_brewer(palette = "Set2") +
+  theme_minimal()
+
+
+```
+
+### 3.top 10 common crime plot
+
+```{r}
+library(stringr)
+crime_2020_2024 <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ)
+  ) %>%
+  filter(year >= 2020, year <= 2024)
+
+# ---- Top 10 crime types ----
+top10_crimes <- crime_2020_2024 %>%
+  count(`Crm Cd Desc`, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    # wrap long labels nicely
+    crime_label = str_wrap(`Crm Cd Desc`, width = 25)
+  ) %>%
+  arrange(n)
+
+# ---- Beautiful bar plot ----
+ggplot(top10_crimes,
+       aes(x = n, y = reorder(crime_label, n))) +
+  geom_col(fill = "#4C72B0") +
+  labs(
+    title = "Top 10 Most Common Crimes (2020–2024)",
+    x = "Number of Crimes",
+    y = "Crime Type"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.y = element_text(size = 9),        # smaller y labels
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.margin = margin(10, 20, 10, 30)        # more space on left side
+  )
+
+
+```
+
+### 4.Stolen times distribution plot
+
+```{r}
+# Helper: convert TIME OCC (HHMM) → hour (0–23) robustly
+time_to_hour <- function(x) {
+  x <- as.integer(x)
+
+  dplyr::case_when(
+    is.na(x) ~ NA_integer_,
+    x == 2400 ~ 0L,                     # 24:00 -> 0
+    x < 0 | x > 2359 ~ NA_integer_,     # invalid times
+    x %% 100 >= 60 ~ NA_integer_,       # invalid minutes
+    TRUE ~ x %/% 100                    # HHMM -> HH
+  )
+}
+
+vehicle_stolen <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    hour = time_to_hour(`TIME OCC`),
+    dow  = wday(date_occ, label = TRUE, week_start = 1)  # Monday = 1
+  ) %>%
+  filter(
+    year >= 2020, year <= 2024,
+    `Crm Cd Desc` == "VEHICLE - STOLEN",
+    !is.na(hour), hour >= 0, hour <= 23
+  )
+vehicle_hour <- vehicle_stolen %>%
+  count(hour, name = "n")
+
+ggplot(vehicle_hour,
+       aes(x = hour, y = n)) +
+  geom_col(fill = "steelblue") +
+  scale_x_continuous(breaks = 0:23) +
+  labs(
+    title = "Vehicles Stolen by Hour of Day (2020–2024)",
+    x = "Hour of Day (0–23)",
+    y = "Number of Vehicles Stolen"
+  ) +
+  theme_minimal()
+
+
+```
+
+### 5.Distribution heat map 
+
+```{r}
+library(leaflet)
+library(leaflet.extras)
+
+# Filter to VEHICLE - STOLEN, 2020–2024, with valid lat/lon
+vehicle_stolen_geo <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ)
+  ) %>%
+  filter(
+    `Crm Cd Desc` == "VEHICLE - STOLEN",
+    !is.na(year),
+    year >= 2020, year <= 2024,
+    !is.na(LAT), !is.na(LON),
+    LAT != 0, LON != 0
+  )
+
+
+
+# for performance you can optionally sample a subset:
+# vehicle_stolen_geo_plot <- vehicle_stolen_geo %>% slice_sample(n = 20000)
+vehicle_stolen_geo_plot <- vehicle_stolen_geo
+
+leaflet(vehicle_stolen_geo_plot) %>%
+  addProviderTiles(providers$CartoDB.Positron) %>%
+  addHeatmap(
+    lng = ~LON,
+    lat = ~LAT,
+    blur = 20,
+    radius = 10,
+    max = 0.05
+  ) 
+
+```
+
+### 6.correlated matrix of key variables
+
+```{r}
+library(corrplot)
+
+# ---- Helper: TIME OCC -> hour (0–23, robust) ----
+time_to_hour <- function(x) {
+  x <- as.integer(x)
+
+  dplyr::case_when(
+    is.na(x) ~ NA_integer_,
+    x == 2400 ~ 0L,
+    x < 0 | x > 2359 ~ NA_integer_,
+    x %% 100 >= 60 ~ NA_integer_,
+    TRUE ~ x %/% 100
+  )
+}
+
+# ---- Basic cleaning & key variables ----
+crime_clean <- crime_raw %>%
+  mutate(
+    # parse date and year
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+
+    # time variables
+    hour = time_to_hour(`TIME OCC`),
+    month = month(date_occ, label = TRUE, abbr = TRUE),
+
+    # Part I / II
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    ),
+
+    # clean sex
+    sex_raw = str_trim(toupper(`Vict Sex`)),
+    sex = case_when(
+      sex_raw == "M" ~ "Male",
+      sex_raw == "F" ~ "Female",
+      TRUE           ~ "Unknown / Other"
+    ),
+
+    # group race from Vict Descent (very rough grouping)
+    race = case_when(
+      `Vict Descent` %in% c("W") ~ "White",
+      `Vict Descent` %in% c("B") ~ "Black",
+      `Vict Descent` %in% c("H") ~ "Hispanic",
+      `Vict Descent` %in% c("A", "C", "J", "K", "L", "V") ~ "Asian / Pacific",
+      is.na(`Vict Descent`) ~ "Unknown",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(
+    !is.na(date_occ),
+    year >= 2020, year <= 2024,
+    !is.na(`Crm Cd Desc`),
+    !is.na(hour), hour >= 0, hour <= 23,
+    !is.na(month),
+    !is.na(part)
+  )
+
+# ---- Find top 5 crime types ----
+top5_crimes <- crime_clean %>%
+  count(`Crm Cd Desc`, sort = TRUE) %>%
+  slice_head(n = 5) %>%
+  pull(`Crm Cd Desc`)
+
+top5_data <- crime_clean %>%
+  filter(`Crm Cd Desc` %in% top5_crimes) %>%
+  mutate(
+    crime_type = str_wrap(`Crm Cd Desc`, width = 25),
+
+    # bin hour into categories to make association more interpretable
+    hour_bin = cut(
+      hour,
+      breaks = c(-1, 5, 11, 17, 23),
+      labels = c("Night (0–5)", "Morning (6–11)",
+                 "Afternoon (12–17)", "Evening (18–23)")
+    )
+  )
+
+# ---- Select variables for association matrix ----
+assoc_data <- top5_data %>%
+  select(
+    crime_type,
+    sex,
+    race,
+    hour_bin,
+    month,
+    part
+  ) %>%
+  # make sure everything is factor
+  mutate(across(everything(), as.factor))
+
+# ---- Function to compute Cramer's V for two categorical vars ----
+cramers_v <- function(x, y) {
+  tbl <- table(x, y)
+  chi2 <- suppressWarnings(chisq.test(tbl, correct = FALSE)$statistic)
+  n <- sum(tbl)
+  k <- min(nrow(tbl), ncol(tbl))
+  v <- sqrt(chi2 / (n * (k - 1)))
+  as.numeric(v)
+}
+
+# ---- Build Cramer's V matrix ----
+vars <- c("crime_type", "sex", "race", "hour_bin", "month", "part")
+p <- length(vars)
+
+cv_mat <- matrix(NA_real_, nrow = p, ncol = p,
+                 dimnames = list(vars, vars))
+
+for (i in seq_along(vars)) {
+  for (j in seq_along(vars)) {
+    if (i == j) {
+      cv_mat[i, j] <- 1
+    } else {
+      cv_mat[i, j] <- cramers_v(assoc_data[[vars[i]]],
+                                assoc_data[[vars[j]]])
+    }
+  }
+}
+
+# ---- Plot the "correlation" (association) matrix ----
+corrplot(
+  cv_mat,
+  method = "color",
+  type   = "upper",
+  tl.col = "black",
+  tl.srt = 45,
+  addCoef.col = "black",
+  number.cex = 0.7,
+  diag = FALSE,
+  title = "Association Matrix (Cramer's V) for Top 5 Crimes and Key Variables",
+  mar = c(0, 0, 2, 0)
+)
+
+```

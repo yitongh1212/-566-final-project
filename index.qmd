@@ -1,0 +1,498 @@
+---
+title: "566 Final project"
+author: Yitong Huang
+format: html
+embed-resources: true
+---
+
+## **Methods**
+
+### Data
+
+The dataset used in this project is *Crime Data from 2020 to Present*, obtained from the City of Los Angeles Open Data portal. It includes every crime reported to LAPD between January 2020 and December 2025. Each record includes:
+
+Date and time of occurrence
+
+1.Crime classification (Part I / II)
+
+2.Specific crime code and description
+
+3.Victim characteristics (age, sex, descent)
+
+4.Weapon and premise information
+
+5.Police reporting district
+
+6.Latitude/longitude (with privacy jittering)
+
+7.Case status (e.g., Arrest, Investigation Continued)
+
+### Data Cleaning Steps
+
+*A detailed description will be placed on the “About the Data” page of the website.*
+
+1.removed all the record that lack enough information
+
+2.Crime stratified by Part I vs Part II
+
+3.Complete the abbreviations for some variable
+
+4.Removed the 2025 data
+
+5.the code does not have so much use for us to learn, so removed the code
+
+### Tools Used
+
+**R with tidyverse**, sf, leaflet, plotly
+
+**Quarto** for report generation
+
+**GitHub Pages** for hosting
+
+**Interactive elements** using plotly or leaflet maps
+
+### Analysis
+
+**Total distribution of the crime:** distribution among time(year and month)
+
+**research on a specific type of crime:** use the most common type to do research
+
+**Overall evaluation of the crime data:** heat map, correlated matrix
+
+## **Results**
+
+```{r}
+#| echo: false
+#| message: false
+#| warning: false
+library(tidyverse)
+library(lubridate)
+crime_raw <- readr::read_csv("/Users/huangyitong/Desktop/PM566/yitong website/data/Crime_Data_from_2020_to_Present_20251205.csv")
+```
+
+crime distribution in time
+
+Firstly make a overall plot describing the trend of crime numbers in year from "2020 to 2024" stratified by Part I vs Part II
+
+### 1.overall year time trend plot 
+
+```{r}
+#| echo: false
+# ---- Extract year + Part classification ----
+crime_year_part <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(year),
+    year >= 2020, year <= 2024,         # ignore 2025
+    !is.na(part)
+  )
+
+# ---- Summarize crime counts by year × Part ----
+crime_yearly_part <- crime_year_part %>%
+  count(year, part, name = "n")
+
+# ---- Grouped Bar Plot ----
+ggplot(crime_yearly_part,
+       aes(x = factor(year), y = n, fill = part)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Crime Numbers in Los Angeles (2020–2024)",
+    subtitle = "Stratified by Part I vs Part II",
+    x = "Year",
+    y = "Number of Crimes",
+    fill = "Crime Category"
+  ) +
+  theme_minimal() +
+  scale_fill_brewer(palette = "Set2")
+
+
+```
+
+The part I crime increase from 2020 to 2023, while the part II crime only increase from 2020 to 2022. The both crime decrease a lot at 2024, I guest this change might refer to the government measure towards Covid-19. With less restriction, the society is more stable and less crime is cause.
+
+Then research the trend of crime numbers in month from "2020 to 2024" stratified by Part I vs Part II, which can show in a year circle how the crime number will change.
+
+### 2.Overall month trend plot
+
+```{r}
+#| echo: false
+
+
+# ---- Extract month + Part classification ----
+crime_month_part <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    month = month(date_occ, label = TRUE, abbr = TRUE),  # Jan, Feb, ...
+    month_num = month(date_occ),                         # numeric month for ordering
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    )
+  ) %>%
+  filter(
+    !is.na(month),
+    year >= 2020, year <= 2024,    # IGNORE 2025
+    !is.na(part)
+  )
+
+# ---- Aggregate crime counts by month across all 2020–2024 ----
+crime_monthly_part <- crime_month_part %>%
+  count(month_num, month, part, name = "n") %>%
+  arrange(month_num)
+
+# ---- Bar plot: Month vs Total Crime Count (stratified by Part I / II) ----
+ggplot(crime_monthly_part,
+       aes(x = month, y = n, fill = part)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Crime Numbers by Month (Aggregated 2020–2024)",
+    subtitle = "Stratified by Part I vs Part II",
+    x = "Month",
+    y = "Total Crime Count (2020–2024)",
+    fill = "Crime Category"
+  ) +
+  scale_fill_brewer(palette = "Set2") +
+  theme_minimal()
+
+
+```
+
+It is shown that the crime number decrease from Jan to Dec to part II, and part I is most the same during the month. All the month did not have obvious change in the numbers except for the Dec to Jan. The new year may count for a important factor for people to make the crime.
+
+If I want to study a certain type of crime, then a crime for a large number is more worth learning, first I need to find top 10 crime that happened most
+
+### 3.top 10 common crime plot
+
+```{r}
+#| echo: false
+library(stringr)
+crime_2020_2024 <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ)
+  ) %>%
+  filter(year >= 2020, year <= 2024)
+
+# ---- Top 10 crime types ----
+top10_crimes <- crime_2020_2024 %>%
+  count(`Crm Cd Desc`, sort = TRUE) %>%
+  slice_head(n = 10) %>%
+  mutate(
+    # wrap long labels nicely
+    crime_label = str_wrap(`Crm Cd Desc`, width = 25)
+  ) %>%
+  arrange(n)
+
+# ---- Beautiful bar plot ----
+ggplot(top10_crimes,
+       aes(x = n, y = reorder(crime_label, n))) +
+  geom_col(fill = "#4C72B0") +
+  labs(
+    title = "Top 10 Most Common Crimes (2020–2024)",
+    x = "Number of Crimes",
+    y = "Crime Type"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    axis.text.y = element_text(size = 9),        # smaller y labels
+    plot.title = element_text(size = 16, face = "bold"),
+    plot.margin = margin(10, 20, 10, 30)        # more space on left side
+  )
+
+
+```
+
+It is shown that the vehicle-stolen is the most common crime, its numbers is pretty much biggger than the 2nd common crime, so the next topic I will focus on the vehicle stolen to do the research.
+
+I want to know the stolen times for hour in each day from" 2020 to 2024"
+
+### 4.Stolen times distribution plot
+
+```{r}
+#| echo: false
+# Helper: convert TIME OCC (HHMM) → hour (0–23) robustly
+time_to_hour <- function(x) {
+  x <- as.integer(x)
+
+  dplyr::case_when(
+    is.na(x) ~ NA_integer_,
+    x == 2400 ~ 0L,                     # 24:00 -> 0
+    x < 0 | x > 2359 ~ NA_integer_,     # invalid times
+    x %% 100 >= 60 ~ NA_integer_,       # invalid minutes
+    TRUE ~ x %/% 100                    # HHMM -> HH
+  )
+}
+
+vehicle_stolen <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+    hour = time_to_hour(`TIME OCC`),
+    dow  = wday(date_occ, label = TRUE, week_start = 1)  # Monday = 1
+  ) %>%
+  filter(
+    year >= 2020, year <= 2024,
+    `Crm Cd Desc` == "VEHICLE - STOLEN",
+    !is.na(hour), hour >= 0, hour <= 23
+  )
+vehicle_hour <- vehicle_stolen %>%
+  count(hour, name = "n")
+
+ggplot(vehicle_hour,
+       aes(x = hour, y = n)) +
+  geom_col(fill = "steelblue") +
+  scale_x_continuous(breaks = 0:23) +
+  labs(
+    title = "Vehicles Stolen by Hour of Day (2020–2024)",
+    x = "Hour of Day (0–23)",
+    y = "Number of Vehicles Stolen"
+  ) +
+  theme_minimal()
+
+
+
+```
+
+It is shown that the crime got increase from 4-18 o'clock, then decrease from 22 to 4 o'clock, the crime number increase a lot at night, and interesting thing is the 12 o'clock have a high increase, because the record is big enough to avoid the exception, it is may be everyone is resting at 12o'clock after the morning work, which is a perfect time for steal the car.
+
+Overall,I want to make a heat map to review distribution of the vehicle-stolen crime
+
+### 5.Distribution heat map 
+
+```{r}
+#| echo: false
+library(leaflet)
+library(leaflet.extras)
+
+# Filter to VEHICLE - STOLEN, 2020–2024, with valid lat/lon
+vehicle_stolen_geo <- crime_raw %>%
+  mutate(
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ)
+  ) %>%
+  filter(
+    `Crm Cd Desc` == "VEHICLE - STOLEN",
+    !is.na(year),
+    year >= 2020, year <= 2024,
+    !is.na(LAT), !is.na(LON),
+    LAT != 0, LON != 0
+  )
+
+
+
+# for performance you can optionally sample a subset:
+# vehicle_stolen_geo_plot <- vehicle_stolen_geo %>% slice_sample(n = 20000)
+vehicle_stolen_geo_plot <- vehicle_stolen_geo
+
+leaflet(vehicle_stolen_geo_plot) %>%
+  addProviderTiles(providers$CartoDB.Positron) %>%
+  addHeatmap(
+    lng = ~LON,
+    lat = ~LAT,
+    blur = 20,
+    radius = 10,
+    max = 0.05
+  ) 
+
+```
+
+It shows the exact distribution of vehicle-stolen in LA, showing us which street and community have more changes to have the vehicle-stolen, so relevant measure like the police management and people's evaluation to live in could have a reference.
+
+Lastly, I want to make a correlated matrix showing the relationship of the crime(only count for top 5 common crime) ,victim's sex race and time(hour),time(month) part(I or II)
+
+### 6.correlated matrix of key variables
+
+```{r}
+#| echo: false
+
+library(corrplot)
+
+# ---- Helper: TIME OCC -> hour (0–23, robust) ----
+time_to_hour <- function(x) {
+  x <- as.integer(x)
+
+  dplyr::case_when(
+    is.na(x) ~ NA_integer_,
+    x == 2400 ~ 0L,
+    x < 0 | x > 2359 ~ NA_integer_,
+    x %% 100 >= 60 ~ NA_integer_,
+    TRUE ~ x %/% 100
+  )
+}
+
+# ---- Basic cleaning & key variables ----
+crime_clean <- crime_raw %>%
+  mutate(
+    # parse date and year
+    date_occ = parse_date_time(
+      `DATE OCC`,
+      orders = "Y b d I:M:S p",
+      tz = "America/Los_Angeles"
+    ),
+    year = year(date_occ),
+
+    # time variables
+    hour = time_to_hour(`TIME OCC`),
+    month = month(date_occ, label = TRUE, abbr = TRUE),
+
+    # Part I / II
+    part = case_when(
+      `Part 1-2` == 1 ~ "Part I",
+      `Part 1-2` == 2 ~ "Part II",
+      TRUE            ~ NA_character_
+    ),
+
+    # clean sex
+    sex_raw = str_trim(toupper(`Vict Sex`)),
+    sex = case_when(
+      sex_raw == "M" ~ "Male",
+      sex_raw == "F" ~ "Female",
+      TRUE           ~ "Unknown / Other"
+    ),
+
+    # group race from Vict Descent (very rough grouping)
+    race = case_when(
+      `Vict Descent` %in% c("W") ~ "White",
+      `Vict Descent` %in% c("B") ~ "Black",
+      `Vict Descent` %in% c("H") ~ "Hispanic",
+      `Vict Descent` %in% c("A", "C", "J", "K", "L", "V") ~ "Asian / Pacific",
+      is.na(`Vict Descent`) ~ "Unknown",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(
+    !is.na(date_occ),
+    year >= 2020, year <= 2024,
+    !is.na(`Crm Cd Desc`),
+    !is.na(hour), hour >= 0, hour <= 23,
+    !is.na(month),
+    !is.na(part)
+  )
+
+# ---- Find top 5 crime types ----
+top5_crimes <- crime_clean %>%
+  count(`Crm Cd Desc`, sort = TRUE) %>%
+  slice_head(n = 5) %>%
+  pull(`Crm Cd Desc`)
+
+top5_data <- crime_clean %>%
+  filter(`Crm Cd Desc` %in% top5_crimes) %>%
+  mutate(
+    crime_type = str_wrap(`Crm Cd Desc`, width = 25),
+
+    # bin hour into categories to make association more interpretable
+    hour_bin = cut(
+      hour,
+      breaks = c(-1, 5, 11, 17, 23),
+      labels = c("Night (0–5)", "Morning (6–11)",
+                 "Afternoon (12–17)", "Evening (18–23)")
+    )
+  )
+
+# ---- Select variables for association matrix ----
+assoc_data <- top5_data %>%
+  select(
+    crime_type,
+    sex,
+    race,
+    hour_bin,
+    month,
+    part
+  ) %>%
+  # make sure everything is factor
+  mutate(across(everything(), as.factor))
+
+# ---- Function to compute Cramer's V for two categorical vars ----
+cramers_v <- function(x, y) {
+  tbl <- table(x, y)
+  chi2 <- suppressWarnings(chisq.test(tbl, correct = FALSE)$statistic)
+  n <- sum(tbl)
+  k <- min(nrow(tbl), ncol(tbl))
+  v <- sqrt(chi2 / (n * (k - 1)))
+  as.numeric(v)
+}
+
+# ---- Build Cramer's V matrix ----
+vars <- c("crime_type", "sex", "race", "hour_bin", "month", "part")
+p <- length(vars)
+
+cv_mat <- matrix(NA_real_, nrow = p, ncol = p,
+                 dimnames = list(vars, vars))
+
+for (i in seq_along(vars)) {
+  for (j in seq_along(vars)) {
+    if (i == j) {
+      cv_mat[i, j] <- 1
+    } else {
+      cv_mat[i, j] <- cramers_v(assoc_data[[vars[i]]],
+                                assoc_data[[vars[j]]])
+    }
+  }
+}
+
+# ---- Plot the "correlation" (association) matrix ----
+corrplot(
+  cv_mat,
+  method = "color",
+  type   = "upper",
+  tl.col = "black",
+  tl.srt = 45,
+  addCoef.col = "black",
+  number.cex = 0.7,
+  diag = FALSE,
+  title = "Association Matrix (Cramer's V) for Top 5 Crimes and Key Variables",
+  mar = c(0, 0, 2, 0)
+)
+
+```
+
+The results show the relationship between different variables, the value for crime top 5 and part type is 1 because all of them are stratified to 2( which indicate that the most common crime did not cause too much harmful impact, only be evaluated to 2). it is shown that the victim's sex,race, part, and crime type variables all have relationship in pairs to some extend.
+
+## **Conclusion and Summary**
+
+This project examined crime patterns in Los Angeles from 2020–2024 using a cleaned and standardized crime dataset. The analysis explored temporal trends, crime-type frequency, spatial distribution, and cross-variable relationships using visual and statistical methods.
+
+**Temporal Trends:**\
+Crime counts showed clear variation across years. Part I crimes increased steadily from 2020 to 2023, while Part II crimes rose through 2022 before declining. Both categories dropped significantly in 2024. Monthly patterns were relatively stable, with Part I crimes showing little seasonal variation and Part II crimes gradually decreasing toward the end of each year.
+
+**Dominance of Vehicle Theft:**\
+Among all crime categories, **vehicle theft** was by far the most common, occurring at rates substantially higher than any other offense. Hourly patterns revealed that thefts peak between late morning and early evening, with a notable rise around midday. This suggests that theft opportunities increase during active daytime hours when vehicles are frequently parked in public or commercial areas.
+
+**Spatial Concentration:**\
+A heat-map visualization demonstrated that vehicle thefts are not uniformly distributed across Los Angeles. Instead, they cluster in identifiable neighborhoods and corridors, indicating localized hotspots that may benefit from targeted prevention strategies.
+
+**Variable Relationships:**\
+Using Cramer’s V, the analysis showed meaningful associations among crime type, victim sex, victim race, time-of-day categories, month, and Part classification. While none of the relationships were overwhelmingly strong, the pattern indicated that crime characteristics and victim demographics are not independent and may jointly influence risk conditions.
+
+**Overall Insight:**\
+The study reveals consistent temporal patterns, strong spatial clustering, and measurable relationships among key crime variables. These findings highlight the value of open crime data for understanding urban safety dynamics and can support more informed policymaking and resource allocation.
